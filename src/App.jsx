@@ -1,8 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { PILLARS, TYPES, evaluate, parseUpdate, questionsFor, uid } from './engine.js';
+import { PILLARS, TYPES, evaluate, parseUpdate, questionsFor, uid, progressDelta, deadlineRisk, totalMinutes, formatMinutes, computeStreak } from './engine.js';
 
 const LS_PROJECTS = 'mpt_projects_v1';
 const LS_SETTINGS = 'mpt_settings_v1';
+const LS_PLANS = 'mpt_plans_v1';
+const todayKey = () => new Date().toDateString();
 const TYPE_ICON = { film: '🎬', software: '💻', business: '🏢', freelance: '✂️', writing: '✍️', learning: '📚', general: '📌' };
 const STATUS_CHIPS = [
   { id: 'done', label: '✓ Done', cls: 'done' },
@@ -23,6 +25,10 @@ function makeProject({ name, kind = 'project', pillar, type, desc, deadline }) {
     interviewIndex: 0,
     logs: [],
     tasks: [],
+    history: [],
+    timeLogs: [],
+    githubRepo: '',
+    github: null,
     archived: false,
     createdAt: new Date().toISOString(),
     updatedAt: new Date().toISOString(),
@@ -79,12 +85,17 @@ export default function App() {
   const [toast, setToast] = useState('');
   const [showSettings, setShowSettings] = useState(false);
   const [showQuick, setShowQuick] = useState(false);
+  const [showReport, setShowReport] = useState(false);
+  const [plans, setPlans] = useState(() => {
+    try { return JSON.parse(localStorage.getItem(LS_PLANS) || '{}'); } catch { return {}; }
+  });
   const [settings, setSettings] = useState(() => {
     try { return JSON.parse(localStorage.getItem(LS_SETTINGS) || '{}'); } catch { return {}; }
   });
 
   useEffect(() => { localStorage.setItem(LS_PROJECTS, JSON.stringify(projects)); }, [projects]);
   useEffect(() => { localStorage.setItem(LS_SETTINGS, JSON.stringify(settings)); }, [settings]);
+  useEffect(() => { localStorage.setItem(LS_PLANS, JSON.stringify(plans)); }, [plans]);
   useEffect(() => { if (!toast) return; const t = setTimeout(() => setToast(''), 3200); return () => clearTimeout(t); }, [toast]);
 
   const visible = projects.filter((p) => !p.archived);
@@ -114,8 +125,43 @@ export default function App() {
     if (p.id !== id) return p;
     const next = fn({ ...p });
     next.updatedAt = new Date().toISOString();
-    next.evaluation = evaluate(next);
+    if (next._keepEvaluation) {
+      delete next._keepEvaluation;
+      if (!next.evaluation) next.evaluation = evaluate(next);
+    } else {
+      next.evaluation = evaluate(next);
+    }
+    // v2: progress history snapshots (powers weekly delta + history chart)
+    const hist = Array.isArray(next.history) ? next.history : [];
+    const last = hist[hist.length - 1];
+    if (!last || last.overall !== next.evaluation.overall || last.answered !== next.evaluation.answeredCount) {
+      next.history = [...hist, { at: new Date().toISOString(), overall: next.evaluation.overall, answered: next.evaluation.answeredCount }].slice(-160);
+    }
     return next;
+  }));
+
+  const streak = useMemo(() => {
+    const planDates = Object.entries(plans).filter(([, items]) => items.some((i) => i.done || i.createdAt)).map(([d]) => d);
+    return computeStreak(visible, planDates);
+  }, [projects, plans]);
+
+  const deadlineAlerts = useMemo(() => visible
+    .map((p) => ({ p, risk: deadlineRisk(p) }))
+    .filter((x) => x.risk && x.risk.level !== 'ok')
+    .sort((a, b) => a.risk.left - b.risk.left), [projects]);
+
+  const todaysPlan = plans[todayKey()] || [];
+  const addPlanItem = (text, pid) => {
+    const item = { id: uid(), text: text.trim(), projectId: pid || '', done: false, createdAt: new Date().toISOString() };
+    setPlans((prev) => ({ ...prev, [todayKey()]: [...(prev[todayKey()] || []), item] }));
+  };
+  const togglePlanItem = (id) => setPlans((prev) => ({
+    ...prev,
+    [todayKey()]: (prev[todayKey()] || []).map((i) => i.id === id ? { ...i, done: !i.done } : i),
+  }));
+  const removePlanItem = (id) => setPlans((prev) => ({
+    ...prev,
+    [todayKey()]: (prev[todayKey()] || []).filter((i) => i.id !== id),
   }));
 
   const openInterview = (p) => {
@@ -138,6 +184,7 @@ export default function App() {
     a.download = 'manoj-project-tracker-backup.json';
     a.click();
     URL.revokeObjectURL(a.href);
+    setSettings((s) => ({ ...s, lastBackup: new Date().toISOString() }));
     setToast('Backup downloaded.');
   };
 
@@ -184,6 +231,7 @@ export default function App() {
       }
       const json = JSON.parse(text.slice(text.indexOf('{'), text.lastIndexOf('}') + 1));
       updateProject(p.id, (proj) => {
+        proj._keepEvaluation = true;
         proj.evaluation = {
           ...proj.evaluation,
           overall: Math.min(100, Math.max(0, Math.round(json.overall || proj.evaluation.overall))),
@@ -201,6 +249,109 @@ export default function App() {
     }
   };
 
+  const ghHeaders = () => {
+    const t = (settings.githubToken || '').trim();
+    return t ? { Authorization: `Bearer ${t}`, Accept: 'application/vnd.github+json' } : { Accept: 'application/vnd.github+json' };
+  };
+
+  // v2: GitHub sync — public repos work without a token; token enables private repos.
+  const syncGithubFor = async (proj, repoOverride) => {
+    const repo = (repoOverride ?? proj.githubRepo ?? '').trim().replace('https://github.com/', '').replace(/\.git$/, '').replace(/\/$/, '');
+    if (!repo || !repo.includes('/')) { setToast('Enter repo as owner/name first (in the project detail).'); return false; }
+    try {
+      const [cRes, bRes, rRes] = await Promise.all([
+        fetch(`https://api.github.com/repos/${repo}/commits?per_page=100`, { headers: ghHeaders() }),
+        fetch(`https://api.github.com/repos/${repo}/branches?per_page=100`, { headers: ghHeaders() }),
+        fetch(`https://api.github.com/repos/${repo}`, { headers: ghHeaders() }),
+      ]);
+      if (!cRes.ok) throw new Error(`GitHub ${cRes.status}`);
+      const commits = await cRes.json();
+      const branches = bRes.ok ? await bRes.json() : [];
+      const repoJson = rRes.ok ? await rRes.json() : {};
+      const now = Date.now();
+      const inDays = (d) => commits.filter((c) => now - new Date(c.commit?.author?.date || c.commit?.committer?.date).getTime() <= d * 864e5).length;
+      const latest = commits[0];
+      const info = {
+        repo, syncedAt: new Date().toISOString(),
+        commits30: inDays(30), commits7: inDays(7),
+        branches: Array.isArray(branches) ? branches.length : 0,
+        openIssues: repoJson.open_issues_count ?? null,
+        latestMsg: latest?.commit?.message?.split('\n')[0] || '',
+        latestAt: latest?.commit?.author?.date || latest?.commit?.committer?.date || null,
+      };
+      updateProject(proj.id, (p) => {
+        p.githubRepo = repo;
+        p.github = info;
+        p.logs = [{
+          id: uid(), at: new Date().toISOString(),
+          text: `GitHub sync (${repo}): ${info.commits30} commits in 30d · ${info.commits7} in 7d · ${info.branches} branches${info.latestMsg ? ` · Latest: "${info.latestMsg}"` : ''}`,
+          parsed: [],
+        }, ...(p.logs || [])];
+        return p;
+      });
+      setToast(`GitHub synced: ${info.commits30} commits / 30d on ${repo}.`);
+      return true;
+    } catch {
+      setToast('GitHub sync failed — check repo name, and that it is public (or add a token in Settings).');
+      return false;
+    }
+  };
+
+  const syncAllGithub = async () => {
+    const list = visible.filter((p) => (p.githubRepo || '').trim());
+    if (!list.length) { setToast('No repos linked yet — open Find-It/BharatFlow detail and add owner/name.'); return; }
+    for (const p of list) { await syncGithubFor(p); } // sequential: kind to the API
+    setToast('GitHub sync complete for all linked repos.');
+  };
+
+  // v2: Cloud backup via a private GitHub Gist (cross-device sync, no server).
+  const pushCloud = async () => {
+    const token = (settings.githubToken || '').trim();
+    if (!token) { setToast('Add your GitHub token (gist scope) in Settings first.'); setShowSettings(true); return; }
+    try {
+      const body = JSON.stringify({
+        description: 'Manoj Project Tracker backup',
+        public: false,
+        files: { 'manoj-project-tracker-backup.json': { content: JSON.stringify(projects, null, 2) } },
+      });
+      let res, data;
+      if (settings.gistId) {
+        res = await fetch(`https://api.github.com/gists/${settings.gistId}`, { method: 'PATCH', headers: { ...ghHeaders(), 'Content-Type': 'application/json' }, body });
+        data = await res.json();
+      } else {
+        res = await fetch('https://api.github.com/gists', { method: 'POST', headers: { ...ghHeaders(), 'Content-Type': 'application/json' }, body });
+        data = await res.json();
+        if (res.ok && data.id) setSettings((s) => ({ ...s, gistId: data.id }));
+      }
+      if (!res.ok) throw new Error(String(res.status));
+      setSettings((s) => ({ ...s, lastCloudSync: new Date().toISOString() }));
+      setToast('☁ Cloud backup pushed to your private Gist. Pull it on any device.');
+    } catch {
+      setToast('Cloud push failed — token needs "gist" scope. See Settings.');
+    }
+  };
+
+  const pullCloud = async () => {
+    const token = (settings.githubToken || '').trim();
+    if (!token || !settings.gistId) { setToast('Push a cloud backup first (or enter a Gist ID in Settings).'); return; }
+    try {
+      const res = await fetch(`https://api.github.com/gists/${settings.gistId}`, { headers: ghHeaders() });
+      if (!res.ok) throw new Error(String(res.status));
+      const data = await res.json();
+      const file = data.files?.['manoj-project-tracker-backup.json'];
+      const parsed = JSON.parse(file.content);
+      if (!Array.isArray(parsed)) throw new Error('bad gist');
+      if (window.confirm(`Replace current data with the cloud backup (${parsed.length} items)?`)) {
+        setProjects(parsed);
+        setSettings((s) => ({ ...s, lastCloudSync: new Date().toISOString() }));
+        setView({ name: 'dashboard' });
+        setToast('☁ Cloud backup restored on this device.');
+      }
+    } catch {
+      setToast('Cloud pull failed — check Gist ID/token.');
+    }
+  };
+
   return (
     <div className="app">
       <header className="topbar">
@@ -210,6 +361,8 @@ export default function App() {
         </button>
         <nav className="topnav">
           <button onClick={() => setView({ name: 'dashboard' })}>Dashboard</button>
+          <button onClick={() => setShowReport(true)}>📊 Weekly report</button>
+          <button onClick={syncAllGithub} title="Sync commits for all linked repos">⟳ Sync GitHub</button>
           <button onClick={() => setShowQuick(true)}>＋ Quick update</button>
           <button className="primary" onClick={() => setView({ name: 'new' })}>＋ New project / work</button>
           <button onClick={() => setShowSettings(true)}>⚙ Settings</button>
@@ -222,8 +375,14 @@ export default function App() {
           search={search} setSearch={setSearch}
           pillarFilter={pillarFilter} setPillarFilter={setPillarFilter}
           kindFilter={kindFilter} setKindFilter={setKindFilter}
+          streak={streak} deadlineAlerts={deadlineAlerts}
+          todaysPlan={todaysPlan} addPlanItem={addPlanItem} togglePlanItem={togglePlanItem} removePlanItem={removePlanItem}
+          allProjects={visible}
+          lastBackup={settings.lastBackup}
           onOpen={(id) => setView({ name: 'detail', id })}
           onInterview={openInterview}
+          onReport={() => setShowReport(true)}
+          onCloud={pushCloud}
         />
       )}
 
@@ -246,6 +405,7 @@ export default function App() {
           onBack={() => setView({ name: 'dashboard' })}
           onInterview={() => openInterview(current)}
           onLlm={() => llmEnhance(current)}
+          onSyncGithub={(repo) => syncGithubFor(current, repo)}
           hasKey={!!(settings.apiKey || '').trim()}
           setProjects={setProjects}
           setToast={setToast}
@@ -260,6 +420,15 @@ export default function App() {
           updateProject={updateProject}
           onExit={() => setView({ name: 'detail', id: current.id })}
           onFinish={() => { setView({ name: 'detail', id: current.id }); setToast('Evaluation saved. Progress scores updated.'); }}
+          setToast={setToast}
+        />
+      )}
+
+      {showReport && (
+        <WeeklyReport
+          projects={visible}
+          plans={plans}
+          onClose={() => setShowReport(false)}
           setToast={setToast}
         />
       )}
@@ -290,6 +459,7 @@ export default function App() {
           settings={settings} setSettings={setSettings}
           onClose={() => setShowSettings(false)}
           onExport={exportData} onImport={importData}
+          onPushCloud={pushCloud} onPullCloud={pullCloud}
           onReset={() => {
             if (window.confirm('Reset to the 6 starter projects? Your current data will be replaced (export a backup first).')) {
               setProjects(starterProjects());
@@ -311,7 +481,11 @@ export default function App() {
 }
 
 /* ─────────────────────────────── Dashboard ─────────────────────────────── */
-function Dashboard({ projects, all, stats, focus, search, setSearch, pillarFilter, setPillarFilter, kindFilter, setKindFilter, onOpen, onInterview }) {
+function Dashboard({ projects, all, stats, focus, search, setSearch, pillarFilter, setPillarFilter, kindFilter, setKindFilter, streak, deadlineAlerts, todaysPlan, addPlanItem, togglePlanItem, removePlanItem, allProjects, lastBackup, onOpen, onInterview, onReport, onCloud }) {
+  const [planText, setPlanText] = useState('');
+  const [planPid, setPlanPid] = useState('');
+  const planDone = (todaysPlan || []).filter((i) => i.done).length;
+  const oldBackup = !lastBackup || (Date.now() - new Date(lastBackup).getTime()) > 7 * 864e5;
   const nProjects = all.filter((p) => (p.kind || 'project') === 'project').length;
   const nWorks = all.filter((p) => p.kind === 'work').length;
   const resumable = all.filter((p) => p.evaluation && p.evaluation.answeredCount > 0 && !p.evaluation.interviewDone);
@@ -319,7 +493,7 @@ function Dashboard({ projects, all, stats, focus, search, setSearch, pillarFilte
     <main className="wrap">
       <section className="hero">
         <div>
-          <h1>Your future, scored honestly.</h1>
+          <h1>Your future, <em className="hl-lime">scored</em> <span className="hl-blue">honestly.</span></h1>
           <p>Six directions, three pillars. Answer a few questions per project and the tracker tells you <b>how much is done</b> and <b>what exactly is left</b> — then resumes mid-interview next time.</p>
         </div>
         <div className="stat-row">
@@ -371,6 +545,57 @@ function Dashboard({ projects, all, stats, focus, search, setSearch, pillarFilte
         </section>
       )}
 
+      {deadlineAlerts?.length > 0 && (
+        <section className="alert-strip">
+          <b>⏰ Deadline alerts — act before they bite:</b>
+          <div className="alert-list">
+            {deadlineAlerts.map(({ p, risk }) => (
+              <button key={p.id} className={`alert-chip ${risk.level}`} onClick={() => onOpen(p.id)}>
+                {p.kind === 'work' ? '💼' : '🏗️'} {p.name} — {risk.label}
+              </button>
+            ))}
+          </div>
+        </section>
+      )}
+
+      <section className="plan-card">
+        <div className="plan-head">
+          <div>
+            <span className="focus-kicker">🎯 3 Things Today</span>
+            <h3>Today&apos;s top 3 — across all pillars</h3>
+            <p className="muted small">{planDone}/{(todaysPlan || []).length} done today · small daily wins beat big vague plans</p>
+          </div>
+          <div className="streak-pill" title="Consecutive days with a logged update or time entry">🔥 {streak || 0}-day streak</div>
+        </div>
+        <div className="plan-items">
+          {(todaysPlan || []).map((i) => {
+            const proj = (allProjects || []).find((p) => p.id === i.projectId);
+            return (
+              <label key={i.id} className={`task ${i.done ? 'done' : ''}`}>
+                <input type="checkbox" checked={i.done} onChange={() => togglePlanItem(i.id)} />
+                <span>{i.text}{proj ? <em className="plan-proj"> · {proj.name}</em> : ''}</span>
+                <button className="mini" onClick={(e) => { e.preventDefault(); removePlanItem(i.id); }}>✕</button>
+              </label>
+            );
+          })}
+          {(!todaysPlan || todaysPlan.length === 0) && <p className="muted small">No plan yet today. Pick just 3 concrete things — one per pillar is a great spread.</p>}
+        </div>
+        <div className="task-add" style={{ marginTop: 10 }}>
+          <input placeholder="One concrete thing today… e.g. Lock Bharath sheet v2" value={planText} onChange={(e) => setPlanText(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter' && planText.trim()) { addPlanItem(planText, planPid); setPlanText(''); } }} />
+          <select className="plan-select" value={planPid} onChange={(e) => setPlanPid(e.target.value)}>
+            <option value="">No project</option>
+            {(allProjects || []).map((p) => <option key={p.id} value={p.id}>{p.kind === 'work' ? '💼 ' : '🏗️ '}{p.name}</option>)}
+          </select>
+          <button className="primary" onClick={() => { if (planText.trim()) { addPlanItem(planText, planPid); setPlanText(''); } }}>Add</button>
+        </div>
+        <div className="form-actions" style={{ marginTop: 12 }}>
+          <button onClick={onReport}>📊 Weekly report</button>
+          <button onClick={onCloud} title="Needs GitHub token with gist scope (Settings)">☁ Push cloud backup</button>
+          {oldBackup && <span className="muted small">💾 No backup in 7+ days — push one now.</span>}
+        </div>
+      </section>
+
       {resumable.length > 0 && (
         <section className="resume-banner">
           <b>⏵ Evaluations in progress — pick up where you left off:</b>
@@ -409,6 +634,9 @@ function Dashboard({ projects, all, stats, focus, search, setSearch, pillarFilte
           const ev = p.evaluation || evaluate(p);
           const pillar = PILLARS[p.pillar] || PILLARS.general;
           const started = ev.answeredCount > 0;
+          const risk = deadlineRisk(p);
+          const mins = totalMinutes(p);
+          const delta = progressDelta(p);
           return (
             <article key={p.id} className="card" style={{ borderTopColor: pillar.color }}>
               <header>
@@ -424,6 +652,12 @@ function Dashboard({ projects, all, stats, focus, search, setSearch, pillarFilte
               <div className="card-meta">
                 <b>{started ? `${ev.overall}% complete` : 'Not evaluated yet'}</b>
                 <span>Updated {timeAgo(p.updatedAt)}</span>
+              </div>
+              {risk && <p className={`deadline-chip ${risk.level}`}>⏰ {risk.label} · due {p.deadline}</p>}
+              <div className="card-mini-stats">
+                {mins > 0 && <span>⏱ {formatMinutes(mins)} logged</span>}
+                {delta && delta.delta !== 0 && <span>{delta.delta > 0 ? '📈' : '📉'} {delta.delta > 0 ? '+' : ''}{delta.delta}% / 7d</span>}
+                {p.github && <span>🐙 {p.github.commits30} commits/30d</span>}
               </div>
               {started ? (
                 <>
@@ -446,16 +680,16 @@ function Dashboard({ projects, all, stats, focus, search, setSearch, pillarFilte
       </section>
 
       <section className="roadmap card">
-        <h3>🚀 What else should be added? (v2 roadmap)</h3>
+        <h3>🚀 v2 — all built ✅</h3>
         <ul>
-          <li><b>Weekly report:</b> one-page summary — progress delta, blockers, next actions — exportable as PDF/text to share.</li>
-          <li><b>Deadline alerts:</b> a “due in 3 days” strip comparing project deadlines vs real % complete.</li>
-          <li><b>Time logging:</b> “worked 2h today” per project → hours-vs-progress chart.</li>
-          <li><b>GitHub sync:</b> auto-progress for software projects from commits/branches.</li>
-          <li><b>Cloud backup:</b> optional sync so data survives browser/device changes (today: export/import JSON).</li>
-          <li><b>Focus/streak:</b> daily check-in streak + “3 things today” planner across all pillars.</li>
+          <li><b>📊 Weekly report:</b> progress delta (7d), blockers, next actions, hours &amp; logs — download as .txt from the top bar.</li>
+          <li><b>⏰ Deadline alerts:</b> strip on this dashboard comparing deadline vs real % — set deadlines in each project&apos;s detail.</li>
+          <li><b>⏱ Time logging:</b> quick chips (+30m / +1h / +2h) or custom minutes, with a 7-day hours-vs-progress chart in detail.</li>
+          <li><b>🐙 GitHub sync:</b> link owner/name in a software project&apos;s detail → commits (30d/7d), branches, latest commit. Public repos need no token.</li>
+          <li><b>☁ Cloud backup:</b> private GitHub Gist sync across devices — paste a token with <code>gist</code> scope in Settings, then Push/Pull. File export/import still works.</li>
+          <li><b>🎯 3 Things Today + 🔥 streak:</b> daily top-3 planner linked to projects, streak from real logged days.</li>
         </ul>
-        <small>Say the word and any of these becomes the next build. v1 already includes: resumable AI interview, phase-wise % + what's-left, blocker detection, daily updates, manual tasks, export/import, optional real-LLM re-evaluation.</small>
+        <small>v1 core: resumable AI interview, phase-wise % + what&apos;s-left, blocker detection, daily updates, manual tasks, export/import, optional real-LLM re-evaluation.</small>
       </section>
     </main>
   );
@@ -608,7 +842,7 @@ function Interview({ p, startIndex, updateProject, onExit, onFinish, setToast })
 }
 
 /* ─────────────────────────────── Detail ─────────────────────────────── */
-function Detail({ p, updateProject, onBack, onInterview, onLlm, hasKey, setProjects, setToast, setView }) {
+function Detail({ p, updateProject, onBack, onInterview, onLlm, onSyncGithub, hasKey, setProjects, setToast, setView }) {
   const ev = p.evaluation || evaluate(p);
   const pillar = PILLARS[p.pillar] || PILLARS.general;
   const questions = questionsFor(p);
@@ -618,6 +852,29 @@ function Detail({ p, updateProject, onBack, onInterview, onLlm, hasKey, setProje
   const [editingQ, setEditingQ] = useState(null);
   const [editText, setEditText] = useState('');
   const [editStatus, setEditStatus] = useState('');
+  // v2 state
+  const [deadlineDraft, setDeadlineDraft] = useState(p.deadline || '');
+  const [timeMins, setTimeMins] = useState('60');
+  const [timeNote, setTimeNote] = useState('');
+  const [ghDraft, setGhDraft] = useState(p.githubRepo || '');
+  const risk = deadlineRisk(p);
+  const weekMins = totalMinutes(p, Date.now() - 7 * 864e5);
+  const timeBuckets = Array.from({ length: 7 }, (_, i) => {
+    const d = new Date(Date.now() - (6 - i) * 864e5);
+    const mins = (p.timeLogs || []).filter((t) => new Date(t.at).toDateString() === d.toDateString()).reduce((s, t) => s + (t.minutes || 0), 0);
+    return { label: d.toLocaleDateString(undefined, { weekday: 'narrow' }), date: d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }), mins };
+  });
+  const maxBucket = Math.max(1, ...timeBuckets.map((b) => b.mins));
+  const logTime = () => {
+    const mins = parseInt(timeMins, 10);
+    if (!mins || mins <= 0) { setToast('Enter minutes worked (e.g. 90).'); return; }
+    updateProject(p.id, (proj) => {
+      proj.timeLogs = [{ id: uid(), at: new Date().toISOString(), minutes: mins, note: timeNote.trim() }, ...(proj.timeLogs || [])];
+      return proj;
+    });
+    setTimeNote('');
+    setToast(`⏱ Logged ${formatMinutes(mins)} on ${p.name}.`);
+  };
 
   const addLog = () => {
     if (!updateText.trim()) return;
@@ -704,6 +961,78 @@ function Detail({ p, updateProject, onBack, onInterview, onLlm, hasKey, setProje
             </li>
           ))}
         </ol>
+      </section>
+
+      <section className="card v2-card">
+        <h3>⏰ Deadline · ⏱ Time vs Progress · 🐙 GitHub sync</h3>
+        <div className="v2-grid">
+          <div className="v2-box">
+            <h4>Deadline</h4>
+            <input type="date" value={deadlineDraft} onChange={(e) => setDeadlineDraft(e.target.value)} />
+            <div className="form-actions" style={{ marginTop: 10 }}>
+              <button className="primary" onClick={() => { updateProject(p.id, (proj) => { proj.deadline = deadlineDraft; return proj; }); setToast('Deadline saved — alerts compare it against your real %.'); }}>Save deadline</button>
+              {deadlineDraft && <button onClick={() => { setDeadlineDraft(''); updateProject(p.id, (proj) => { proj.deadline = ''; return proj; }); }}>Clear</button>}
+            </div>
+            {risk ? <p className={`deadline-chip ${risk.level}`} style={{ marginTop: 8 }}>⏰ {risk.label} · due {p.deadline}</p> : <p className="muted small">No deadline set. Add one and the dashboard will warn you if % lags behind the date.</p>}
+            <h4 style={{ marginTop: 18 }}>Progress history</h4>
+            {(p.history || []).length > 1 ? (
+              <div className="hist-chips">
+                {(p.history || []).slice(-10).map((h, i) => <span key={i} className="hist-chip">{new Date(h.at).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}: {h.overall}%</span>)}
+              </div>
+            ) : <p className="muted small">History builds as you update answers — weekly delta appears here and in the Weekly Report.</p>}
+          </div>
+
+          <div className="v2-box">
+            <h4>Log time worked</h4>
+            <div className="chip-row">
+              {[30, 60, 90, 120, 180].map((m) => (
+                <button key={m} className={String(timeMins) === String(m) ? 'chip active' : 'chip'} onClick={() => setTimeMins(String(m))}>+{formatMinutes(m)}</button>
+              ))}
+            </div>
+            <div className="task-add" style={{ marginTop: 10 }}>
+              <input type="number" min="1" placeholder="Minutes" value={timeMins} onChange={(e) => setTimeMins(e.target.value)} style={{ maxWidth: 110 }} />
+              <input placeholder="What did you work on? (optional)" value={timeNote} onChange={(e) => setTimeNote(e.target.value)} />
+              <button className="primary" onClick={logTime}>Log time</button>
+            </div>
+            <p className="muted small" style={{ marginTop: 8 }}>Total: <b>{formatMinutes(totalMinutes(p))}</b> · This week: <b>{formatMinutes(weekMins)}</b></p>
+            <div className="time-bars" aria-label="Hours logged per day, last 7 days">
+              {timeBuckets.map((b, i) => (
+                <div key={i} className="time-bar-col" title={`${b.date}: ${formatMinutes(b.mins)}`}>
+                  <span className="time-bar-val">{b.mins ? formatMinutes(b.mins) : ''}</span>
+                  <div className="time-bar-track"><div className="time-bar-fill" style={{ height: `${Math.round((b.mins / maxBucket) * 100)}%` }} /></div>
+                  <small>{b.label}</small>
+                </div>
+              ))}
+            </div>
+            <div className="logs" style={{ marginTop: 10 }}>
+              {(p.timeLogs || []).slice(0, 4).map((t) => (
+                <div key={t.id} className="log-item"><small>{timeAgo(t.at)} · {formatMinutes(t.minutes)}</small>{t.note && <p>{t.note}</p>}</div>
+              ))}
+              {(!p.timeLogs || p.timeLogs.length === 0) && <p className="muted small">No time logged yet — 30 honest minutes beats a vague week.</p>}
+            </div>
+          </div>
+
+          <div className="v2-box">
+            <h4>GitHub sync (software projects)</h4>
+            <p className="muted small">Link <code>owner/name</code> — commits become hard evidence in your log. Public repos work without a token; private repos need the token in Settings.</p>
+            <input placeholder="e.g. Manoj5415/FindIt-AI" value={ghDraft} onChange={(e) => setGhDraft(e.target.value)} />
+            <div className="form-actions" style={{ marginTop: 10 }}>
+              <button className="primary" onClick={() => onSyncGithub(ghDraft)}>⟳ Sync now</button>
+              <button onClick={() => { updateProject(p.id, (proj) => { proj.githubRepo = ghDraft.trim(); return proj; }); setToast('Repo link saved.'); }}>Save link only</button>
+            </div>
+            {p.github ? (
+              <div className="gh-info">
+                <p><b>🐙 {p.github.repo}</b></p>
+                <p className="muted small">
+                  {p.github.commits30} commits / 30d · {p.github.commits7} / 7d · {p.github.branches} branches
+                  {p.github.openIssues !== null && p.github.openIssues !== undefined ? ` · ${p.github.openIssues} open issues` : ''}
+                </p>
+                {p.github.latestMsg && <p className="small">Latest: “{p.github.latestMsg}” {p.github.latestAt ? `· ${timeAgo(p.github.latestAt)}` : ''}</p>}
+                <p className="muted small">Synced {timeAgo(p.github.syncedAt)}</p>
+              </div>
+            ) : <p className="muted small">Not synced yet.</p>}
+          </div>
+        </div>
       </section>
 
       <section className="card">
@@ -810,8 +1139,10 @@ function QuickUpdate({ projects, onClose, onSave }) {
   );
 }
 
-function SettingsModal({ settings, setSettings, onClose, onExport, onImport, onReset }) {
+function SettingsModal({ settings, setSettings, onClose, onExport, onImport, onReset, onPushCloud, onPullCloud }) {
   const [key, setKey] = useState(settings.apiKey || '');
+  const [ghToken, setGhToken] = useState(settings.githubToken || '');
+  const [gistId, setGistId] = useState(settings.gistId || '');
   const fileRef = useRef(null);
   return (
     <div className="overlay" onClick={onClose}>
@@ -822,9 +1153,32 @@ function SettingsModal({ settings, setSettings, onClose, onExport, onImport, onR
         </label>
         <p className="muted small">Without a key, the built-in local AI engine scores your answers (works offline, on GitHub Pages). With a key, “✨ AI re-evaluate” and “AI-improve answer” call Gemini/OpenAI directly from your browser. The key is never sent anywhere else.</p>
         <div className="form-actions">
-          <button className="primary" onClick={() => { setSettings({ apiKey: key.trim() }); onClose(); }}>Save key</button>
-          <button onClick={() => { setKey(''); setSettings({ apiKey: '' }); }}>Clear key</button>
+          <button className="primary" onClick={() => setSettings((s) => ({ ...s, apiKey: key.trim() }))}>Save AI key</button>
+          <button onClick={() => { setKey(''); setSettings((s) => ({ ...s, apiKey: '' })); }}>Clear AI key</button>
         </div>
+        <hr />
+        <h3>☁ Cloud backup &amp; GitHub (cross-device sync)</h3>
+        <p className="muted small">
+          Your tracker data lives in this browser. To sync across devices, create a GitHub token
+          (github.com → Settings → Developer settings → Personal access tokens → classic, scope: <code>gist</code>
+          {' '}+ <code>repo</code> if you sync private repos), paste it here, then <b>Push cloud backup</b>.
+          It stores everything in a <b>private Gist</b> under your account. On another device: paste the same
+          token + Gist ID → <b>Pull cloud backup</b>. Token stays only in this browser.
+          Public-repo commit sync works without any token.
+        </p>
+        <label>GitHub token (gist scope)
+          <input type="password" placeholder="ghp_… or github_pat_…" value={ghToken} onChange={(e) => setGhToken(e.target.value)} />
+        </label>
+        <label>Gist ID (auto-filled after first push)
+          <input placeholder="e.g. abc123…" value={gistId} onChange={(e) => setGistId(e.target.value)} />
+        </label>
+        {settings.lastCloudSync && <p className="muted small">Last cloud sync: {timeAgo(settings.lastCloudSync)}</p>}
+        <div className="form-actions">
+          <button className="primary" onClick={() => setSettings((s) => ({ ...s, githubToken: ghToken.trim(), gistId: gistId.trim() }))}>Save token + Gist ID</button>
+          <button onClick={onPushCloud}>☁ Push cloud backup</button>
+          <button onClick={onPullCloud}>☁ Pull cloud backup</button>
+        </div>
+        <p className="muted small">Tip: click “Save token + Gist ID” first, then Push/Pull, so the latest values are used.</p>
         <hr />
         <h3>Data</h3>
         <p className="muted small">Everything is in localStorage on this device. Export regularly.</p>
@@ -835,6 +1189,89 @@ function SettingsModal({ settings, setSettings, onClose, onExport, onImport, onR
           <button className="danger-btn" onClick={onReset}>Reset to 6 starter projects</button>
         </div>
         <div className="form-actions"><button onClick={onClose}>Close</button></div>
+      </div>
+    </div>
+  );
+}
+
+/* ─────────────────────────────── v2: Weekly report ─────────────────────────────── */
+function buildWeeklyReport(projects, plans) {
+  const weekAgo = Date.now() - 7 * 864e5;
+  const fmtDate = (iso) => new Date(iso).toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+  const evaluated = projects.filter((p) => p.evaluation?.answeredCount > 0);
+  const avg = evaluated.length ? Math.round(evaluated.reduce((s, p) => s + p.evaluation.overall, 0) / evaluated.length) : 0;
+  const streak = computeStreak(projects, Object.keys(plans || {}));
+  const L = [];
+  L.push('MANOJ PROJECT TRACKER — WEEKLY REPORT');
+  L.push(`Week ending ${fmtDate(new Date().toISOString())} · ${projects.length} items · ${evaluated.length} evaluated · Avg progress ${avg}% · 🔥 ${streak}-day streak`);
+  L.push('='.repeat(64));
+  for (const p of projects) {
+    const ev = p.evaluation || evaluate(p);
+    const delta = progressDelta(p, 7);
+    const logsWeek = (p.logs || []).filter((l) => new Date(l.at).getTime() >= weekAgo);
+    const minsWeek = totalMinutes(p, weekAgo);
+    L.push('');
+    L.push(`${p.kind === 'work' ? '[WORK]' : '[PROJECT]'} ${p.name} — ${ev.answeredCount ? `${ev.overall}%` : 'not scored yet'}${delta && ev.answeredCount ? ` (${delta.delta >= 0 ? '+' : ''}${delta.delta}% in 7d)` : ''}`);
+    if (ev.answeredCount) {
+      L.push(`  Stage: ${ev.currentStage} · Confidence ${ev.confidence}%`);
+      (ev.nextActions || []).slice(0, 3).forEach((a, i) => L.push(`  Next ${i + 1}: ${a.action}`));
+      (ev.blockers || []).forEach((b) => L.push(`  ⛔ Blocker: ${b}`));
+      const left = (ev.phases || []).filter((ph) => ph.state !== 'done').map((ph) => ph.title);
+      if (left.length) L.push(`  Still left: ${left.join(' · ')}`);
+    } else {
+      L.push('  Interview pending — answer it to get scored.');
+    }
+    L.push(`  Time: ${formatMinutes(minsWeek)} this week · Updates this week: ${logsWeek.length}`);
+    logsWeek.slice(0, 4).forEach((l) => L.push(`    - ${fmtDate(l.at)}: ${l.text}`));
+    if (p.deadline) { const r = deadlineRisk(p); L.push(`  Deadline: ${p.deadline}${r ? ` — ${r.label}` : ''}`); }
+    if (p.github) L.push(`  GitHub: ${p.github.commits30} commits/30d (${p.github.repo})`);
+  }
+  L.push('');
+  L.push('-'.repeat(64));
+  const blocked = projects.filter((p) => p.evaluation?.blockers?.length);
+  if (blocked.length) { L.push('⛔ BLOCKERS TO CLEAR:'); blocked.forEach((p) => L.push(`  - ${p.name}: ${p.evaluation.blockers[0]}`)); }
+  const planEntries = Object.entries(plans || {}).filter(([d]) => new Date(d).getTime() >= weekAgo - 864e5).sort().reverse();
+  if (planEntries.length) {
+    L.push('🎯 3-THINGS PLANS (last 7 days):');
+    planEntries.forEach(([d, items]) => {
+      const done = items.filter((i) => i.done).length;
+      L.push(`  ${d}: ${done}/${items.length} done`);
+      items.forEach((i) => L.push(`    ${i.done ? '✓' : '○'} ${i.text}`));
+    });
+  }
+  L.push('-'.repeat(64));
+  const danger = projects.map((p) => ({ p, r: deadlineRisk(p) })).find((x) => x.r && x.r.level !== 'ok' && x.r.level !== 'soon');
+  const lowest = [...evaluated].sort((a, b) => a.evaluation.overall - b.evaluation.overall)[0];
+  L.push(`RECOMMENDED FOCUS: ${danger ? `${danger.p.name} (${danger.r.label})` : blocked.length ? `${blocked[0].name} — clear the blocker` : lowest ? `${lowest.name} — lowest at ${lowest.evaluation.overall}%, next action waiting` : 'Start an interview to get scored'}`);
+  return L.join('\n');
+}
+
+function WeeklyReport({ projects, plans, onClose, setToast }) {
+  const text = useMemo(() => buildWeeklyReport(projects, plans), [projects, plans]);
+  const download = () => {
+    const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'weekly-report.txt';
+    a.click();
+    URL.revokeObjectURL(a.href);
+    setToast('Weekly report downloaded.');
+  };
+  const copy = async () => {
+    try { await navigator.clipboard.writeText(text); setToast('Report copied to clipboard.'); }
+    catch { setToast('Copy blocked by browser — use Download instead.'); }
+  };
+  return (
+    <div className="overlay" onClick={onClose}>
+      <div className="modal report-modal" onClick={(e) => e.stopPropagation()}>
+        <h2>📊 Weekly report</h2>
+        <p className="muted small">Progress delta (7 days), blockers, next actions, hours and updates — exportable anywhere.</p>
+        <textarea className="report-box" readOnly value={text} rows={22} />
+        <div className="form-actions">
+          <button className="primary" onClick={download}>⬇ Download .txt</button>
+          <button onClick={copy}>Copy report</button>
+          <button onClick={onClose}>Close</button>
+        </div>
       </div>
     </div>
   );

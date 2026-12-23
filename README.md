@@ -56,13 +56,18 @@ npm run dev     # http://localhost:5173
 npm run build   # production build in dist/
 ```
 
-## v2 roadmap (suggested next builds)
+## v2 — shipped
 
-- Weekly report (progress delta + blockers, exportable)
-- Deadline alerts vs real % complete
-- Time logging per project/work
-- GitHub sync for software projects
-- Cloud backup/sync across devices
-- Daily check-in streaks + "3 things today" planner
+- **📊 Weekly report** — 7-day progress delta, blockers, next actions, hours, updates; download `.txt` or copy
+- **⏰ Deadline alerts** — dashboard strip comparing deadline vs real %; set deadlines in project detail
+- **⏱ Time logging** — quick chips (+30m…+3h) or custom minutes per project; 7-day hours chart + total in detail, hours in weekly report
+- **🐙 GitHub sync** — link `owner/name` in a project detail; commits 30d/7d, branches, latest commit logged as evidence. Public repos need no token; add a token in Settings for private repos. Top bar ⟳ Sync GitHub syncs all linked repos
+- **☁ Cloud backup** — private GitHub Gist sync across devices (Settings: token with `gist` scope → Push/Pull). File export/import also available
+- **🎯 3 Things Today + 🔥 streak** — daily top-3 planner linkable to projects; streak from real logged days
+- **Progress history** — snapshots on every update power the 7-day delta and history chips
+
+Design: Midnight Black `#030407` · Electric Cobalt `#1558C9` · Acid Lime `#D4FF24` (Fraunces italic display, lime pill CTAs, cobalt glow panels). Projects = cobalt badges, Works = lime badges.
+
+**Data safety:** storage keys (`mpt_projects_v1` etc.) never change across versions — updates migrate in place and never overwrite existing saves (new fields default safely). Export a JSON backup before big changes anyway.
 
 Built for Manoj K — 20, Hyderabad. Creative independence × technology × ownership.

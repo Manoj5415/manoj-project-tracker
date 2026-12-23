@@ -5,9 +5,9 @@
 // engine as the fallback.
 
 export const PILLARS = {
-  creative: { label: 'Creative Independence', color: '#e0783c', icon: '🎬', blurb: 'Freelancing, film, animation, storytelling' },
-  tech: { label: 'Technology & Innovation', color: '#2ec4a6', icon: '🤖', blurb: 'AI products and engineering capabilities' },
-  business: { label: 'Business & Ownership', color: '#d4af37', icon: '🏢', blurb: 'Family business and future ventures' },
+  creative: { label: 'Creative Independence', color: '#d4ff24', icon: '🎬', blurb: 'Freelancing, film, animation, storytelling' },
+  tech: { label: 'Technology & Innovation', color: '#4d9fff', icon: '🤖', blurb: 'AI products and engineering capabilities' },
+  business: { label: 'Business & Ownership', color: '#9db8ff', icon: '🏢', blurb: 'Family business and future ventures' },
 };
 
 export const TYPES = {
@@ -281,3 +281,67 @@ export function questionsFor(project) {
 }
 
 export const uid = () => Math.random().toString(36).slice(2, 9) + Date.now().toString(36);
+
+// ── v2 helpers ─────────────────────────────────────────────────────────────
+export function progressDelta(p, days = 7) {
+  const hist = (p.history || []).filter((h) => h && typeof h.overall === 'number');
+  if (!hist.length) return null;
+  const now = Date.now();
+  const target = now - days * 864e5;
+  let before = null;
+  for (const h of hist) {
+    if (new Date(h.at).getTime() <= target) before = h;
+  }
+  if (!before) before = hist[0];
+  const current = p.evaluation?.overall ?? hist[hist.length - 1].overall;
+  return { from: before.overall, to: current, delta: current - before.overall, fromAt: before.at };
+}
+
+export function daysUntil(dateStr) {
+  if (!dateStr) return null;
+  const d = new Date(dateStr + 'T23:59:59');
+  if (Number.isNaN(d.getTime())) return null;
+  return Math.ceil((d.getTime() - Date.now()) / 864e5);
+}
+
+export function deadlineRisk(p) {
+  const left = daysUntil(p.deadline);
+  if (left === null) return null;
+  const pct = p.evaluation?.overall || 0;
+  if (left < 0) return { level: 'overdue', label: `${Math.abs(left)}d overdue`, left, pct };
+  if (left <= 3 && pct < 80) return { level: 'danger', label: `Due in ${left}d · only ${pct}%`, left, pct };
+  if (left <= 7 && pct < 50) return { level: 'warn', label: `Due in ${left}d · ${pct}% — risk`, left, pct };
+  if (left <= 7) return { level: 'soon', label: `Due in ${left}d · ${pct}%`, left, pct };
+  return { level: 'ok', label: `${left}d left · ${pct}%`, left, pct };
+}
+
+export function totalMinutes(p, since = null) {
+  return (p.timeLogs || []).reduce((s, t) => {
+    if (since && new Date(t.at).getTime() < since) return s;
+    return s + (t.minutes || 0);
+  }, 0);
+}
+
+export const formatMinutes = (m) => {
+  if (!m) return '0m';
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60); const r = m % 60;
+  return r ? `${h}h ${r}m` : `${h}h`;
+};
+
+// Distinct active days (logs + time logs) → current streak ending today/yesterday.
+export function computeStreak(projects, extraDates = []) {
+  const set = new Set(extraDates);
+  (projects || []).forEach((p) => {
+    (p.logs || []).forEach((l) => set.add(new Date(l.at).toDateString()));
+    (p.timeLogs || []).forEach((t) => set.add(new Date(t.at).toDateString()));
+  });
+  let streak = 0;
+  const cursor = new Date();
+  if (!set.has(cursor.toDateString())) cursor.setDate(cursor.getDate() - 1); // allow today pending
+  while (set.has(cursor.toDateString())) {
+    streak += 1;
+    cursor.setDate(cursor.getDate() - 1);
+  }
+  return streak;
+}
